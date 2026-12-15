@@ -1,0 +1,228 @@
+import glob
+import time
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from pipeline import (
+    pairwise_homographies,
+    chain_homographies,
+    panorama_canvas,
+    warp_forward,
+    warp_inverse,
+    make_feather_alpha_mask,
+)
+
+
+def warp_inverse_nearest(
+    src_img: np.ndarray,
+    H: np.ndarray,
+    canvas_shape: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    비교용: 역방향 워핑 + 최근접 이웃 보간 (Nearest-Neighbor Interpolation)
+    - 주변 4개 픽셀을 가중 평균하지 않고 가장 가까운 정수 좌표(round) 1개 픽셀만 샘플링
+    """
+    canvas_h, canvas_w = canvas_shape
+    src_h, src_w = src_img.shape[:2]
+    src_float = src_img.astype(np.float64)
+
+    H_inv = np.linalg.inv(H)
+
+    xx, yy = np.meshgrid(
+        np.arange(canvas_w, dtype=np.float64),
+        np.arange(canvas_h, dtype=np.float64),
+    )
+    ones = np.ones_like(xx)
+    grid_h = np.stack([xx.ravel(), yy.ravel(), ones.ravel()], axis=0)
+    src_coords_h = H_inv @ grid_h
+
+    w = src_coords_h[2]
+    src_x = (src_coords_h[0] / w).reshape(canvas_h, canvas_w)
+    src_y = (src_coords_h[1] / w).reshape(canvas_h, canvas_w)
+
+    # 가장 가까운 정수 픽셀로 반올림 (Nearest-Neighbor)
+    nn_x = np.round(src_x).astype(int)
+    nn_y = np.round(src_y).astype(int)
+
+    valid_mask = (nn_x >= 0) & (nn_y >= 0) & (nn_x < src_w) & (nn_y < src_h)
+
+    if src_img.ndim == 3:
+        warped = np.zeros((canvas_h, canvas_w, src_img.shape[2]), dtype=np.float64)
+    else:
+        warped = np.zeros((canvas_h, canvas_w), dtype=np.float64)
+
+    warped[valid_mask] = src_float[nn_y[valid_mask], nn_x[valid_mask]]
+    return warped, valid_mask
+
+
+def stitch_with_method(
+    images: list[np.ndarray],
+    H_to_ref_list: list[np.ndarray],
+    method: str,
+) -> tuple[np.ndarray, float, float]:
+    """
+    지정된 워핑/보간 방식('forward', 'inv_nearest', 'inv_bilinear')으로 파노라마 합성 및
+    유효 영역 내 빈 구멍 비율(Hole Ratio)과 소요 시간 측정
+    """
+    canvas_w, canvas_h, H_canvas_list = panorama_canvas(images, H_to_ref_list)
+    canvas_shape = (canvas_h, canvas_w)
+
+    acc_image = np.zeros((canvas_h, canvas_w, 3), dtype=np.float64)
+    acc_weight = np.zeros((canvas_h, canvas_w), dtype=np.float64)
+
+    # 역방향 보간(Bilinear)의 valid_mask를 기준 유효 영역(Ground-truth footprint)으로 사용하여
+    # 순방향 워핑에서 누락된 구멍(Hole) 비율을 정확하게 산출
+    union_expected_mask = np.zeros((canvas_h, canvas_w), dtype=bool)
+    union_filled_mask = np.zeros((canvas_h, canvas_w), dtype=bool)
+
+    t_start = time.perf_counter()
+
+    for img, H_c in zip(images, H_canvas_list):
+        src_alpha = make_feather_alpha_mask(img.shape)
+        _, expected_mask = warp_inverse(img, H_c, canvas_shape)
+        union_expected_mask |= expected_mask
+
+        if method == "forward":
+            warped_img, valid_mask = warp_forward(img, H_c, canvas_shape)
+            warped_alpha, _ = warp_forward(src_alpha, H_c, canvas_shape)
+        elif method == "inv_nearest":
+            warped_img, valid_mask = warp_inverse_nearest(img, H_c, canvas_shape)
+            warped_alpha, _ = warp_inverse_nearest(src_alpha, H_c, canvas_shape)
+        elif method == "inv_bilinear":
+            warped_img, valid_mask = warp_inverse(img, H_c, canvas_shape)
+            warped_alpha, _ = warp_inverse(src_alpha, H_c, canvas_shape)
+        else:
+            raise ValueError(f"지원하지 않는 method: {method}")
+
+        union_filled_mask |= valid_mask
+        weight = np.where(valid_mask, warped_alpha, 0.0)
+
+        acc_image += warped_img * weight[:, :, None]
+        acc_weight += weight
+
+    nonzero = acc_weight > 1e-8
+    acc_image[nonzero] /= acc_weight[nonzero, None]
+    pano = np.clip(acc_image, 0, 255).astype(np.uint8)
+
+    elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+
+    # 유효 풋프린트 내에서 채워지지 않은 구멍(Hole) 비율 계산
+    holes = union_expected_mask & (~union_filled_mask)
+    hole_ratio = (np.sum(holes) / max(np.sum(union_expected_mask), 1)) * 100.0
+
+    return pano, hole_ratio, elapsed_ms
+
+
+def measure_roundtrip_quality(img: np.ndarray, H: np.ndarray, method: str) -> tuple[float, float]:
+    """
+    원본 이미지를 H로 워핑했다가 다시 H^(-1)로 역워핑했을 때의 복원 정밀도(MAE, PSNR) 측정
+    - 확대/회전 변환이 포함된 상태에서 보간법의 화질 보존력을 정량 비교
+    """
+    h, w = img.shape[:2]
+    _, _, H_c_list = panorama_canvas([img], [H])
+    H_c = H_c_list[0]
+    H_c_inv = np.linalg.inv(H_c)
+
+    # 1단계: 원본 -> 워핑 캔버스 (약간 확대/기울어진 상태)
+    cw, ch, _ = panorama_canvas([img], [H])
+    if method == "forward":
+        warped, _ = warp_forward(img, H_c, (ch, cw))
+        recovered, valid = warp_forward(warped, H_c_inv, (h, w))
+    elif method == "inv_nearest":
+        warped, _ = warp_inverse_nearest(img, H_c, (ch, cw))
+        recovered, valid = warp_inverse_nearest(warped, H_c_inv, (h, w))
+    else:
+        warped, _ = warp_inverse(img, H_c, (ch, cw))
+        recovered, valid = warp_inverse(warped, H_c_inv, (h, w))
+
+    # 테두리 10px 제외 유효 영역에서 원본과 복원본 차이 계산
+    inner = np.zeros((h, w), dtype=bool)
+    inner[10:-10, 10:-10] = True
+    eval_mask = valid & inner
+
+    orig_f = img.astype(np.float64)[eval_mask]
+    rec_f = recovered[eval_mask]
+
+    mae = float(np.mean(np.abs(orig_f - rec_f)))
+    mse = float(np.mean((orig_f - rec_f) ** 2))
+    psnr = 10.0 * np.log10((255.0 ** 2) / max(mse, 1e-12))
+    return mae, psnr
+
+
+def run_e5(frame_pattern: str = "set1_frames/frame_*.jpg", num_frames: int = 3):
+    paths = sorted(glob.glob(frame_pattern))[:num_frames]
+    color_imgs = [cv2.imread(p) for p in paths]
+    gray_imgs = [cv2.cvtColor(im, cv2.COLOR_BGR2GRAY) for im in color_imgs]
+
+    # 1. 인접 호모그래피 계산 및 중앙 프레임 기준 Chaining (1회 수행 후 고정)
+    pairwise_H = pairwise_homographies(gray_imgs, ratio_thresh=0.75, num_iters=1000, reproj_thresh=3.0)
+    ref_idx = num_frames // 2
+    H_to_ref = chain_homographies(pairwise_H, ref_idx=ref_idx)
+
+    # 왕복(Round-trip) 화질 측정용 투영 행렬 (가장 바깥쪽 프레임의 체이닝 행렬 사용)
+    H_outer = H_to_ref[0]
+
+    methods = [
+        ("Forward Warping", "forward"),
+        ("Inverse + Nearest-Neighbor", "inv_nearest"),
+        ("Inverse + Bilinear (Ours)", "inv_bilinear"),
+    ]
+
+    md_lines = [
+        "| 워핑 및 보간 방식 | 빈 구멍 비율 (Hole Ratio) | 왕복 복원 오차 (MAE) | 왕복 화질 (PSNR) | 처리 시간 (ms) |",
+        "| :--- | :---: | :---: | :---: | :---: |",
+    ]
+
+    panos = {}
+    for label, m_key in methods:
+        pano, hole_ratio, elapsed_ms = stitch_with_method(color_imgs, H_to_ref, method=m_key)
+        mae, psnr = measure_roundtrip_quality(color_imgs[0], H_outer, method=m_key)
+        panos[label] = pano
+
+        md_lines.append(
+            f"| **{label}** | **{hole_ratio:.2f}%** | {mae:.2f} | **{psnr:.2f} dB** | {elapsed_ms:.1f} ms |"
+        )
+
+    table_text = "\n".join(md_lines)
+    print("\n[E5: 워핑 및 보간 방식별 정량 비교]\n")
+    print(table_text)
+    with open("e5_table.md", "w", encoding="utf-8") as f:
+        f.write(table_text + "\n")
+
+    # 2. 시각적 비교 그림 생성: 전체 파노라마 + 외곽 확대(Zoom-in) 크롭 비교
+    # 외곽 프레임(0번 프레임) 영역을 확대하여 구멍(Holes)과 계단 현상(Aliasing) 극명히 노출
+    _, _, H_c_list = panorama_canvas(color_imgs, H_to_ref)
+    h0, w0 = color_imgs[0].shape[:2]
+    center_pt = H_c_list[0] @ np.array([w0 * 0.35, h0 * 0.45, 1.0])
+    cx, cy = int(center_pt[0] / center_pt[2]), int(center_pt[1] / center_pt[2])
+    crop_r = 90  # 180 x 180 확대 패치
+
+    fig, axes = plt.subplots(2, 3, figsize=(18, 9))
+    for col_idx, (label, _) in enumerate(methods):
+        rgb_pano = cv2.cvtColor(panos[label], cv2.COLOR_BGR2RGB)
+        ph, pw = rgb_pano.shape[:2]
+
+        y1, y2 = max(0, cy - crop_r), min(ph, cy + crop_r)
+        x1, x2 = max(0, cx - crop_r), min(pw, cx + crop_r)
+        zoom_patch = rgb_pano[y1:y2, x1:x2]
+
+        # 상단: 전체 파노라마 (확대 영역 빨간 박스 표시)
+        pano_boxed = rgb_pano.copy()
+        cv2.rectangle(pano_boxed, (x1, y1), (x2, y2), (255, 0, 0), 4)
+        axes[0, col_idx].imshow(pano_boxed)
+        axes[0, col_idx].set_title(label, fontsize=12, fontweight="bold")
+        axes[0, col_idx].axis("off")
+
+        # 하단: 180x180 확대 영역 (Holes 및 계단 현상 비교)
+        axes[1, col_idx].imshow(zoom_patch)
+        axes[1, col_idx].set_title("Zoomed-in Region (180x180)", fontsize=10)
+        axes[1, col_idx].axis("off")
+
+    plt.tight_layout()
+    plt.savefig("e5_comparison.png", dpi=200, bbox_inches="tight")
+    plt.close()
+    print("\n비교 그림 저장 완료: e5_comparison.png / 표 저장 완료: e5_table.md")
+
+
+if __name__ == "__main__":
+    run_e5()
