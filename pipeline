@@ -1,0 +1,763 @@
+import numpy as np
+
+
+def convolve2d(image: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+
+    img_h, img_w = image.shape
+    ker_h, ker_w = kernel.shape
+    pad_h, pad_w = ker_h // 2, ker_w // 2
+
+    padding = np.pad(image, ((pad_h, pad_h), (pad_w, pad_w)), mode="edge")
+    output = np.zeros_like(image, dtype=np.float64)
+
+    # 슬라이딩 윈도우 연산
+    for r in range(img_h):
+        for c in range(img_w):
+            patch = padding[r : r + ker_h, c : c + ker_w]
+            output[r, c] = np.sum(patch * kernel)
+
+    return output
+
+
+def gaussian_kernel(sigma: float) -> np.ndarray:
+    
+    radius = int(np.ceil(3 * sigma))
+    size = 2 * radius + 1
+
+    ax = np.arange(-radius, radius + 1, dtype=np.float64)
+    xx, yy = np.meshgrid(ax, ax)
+
+    kernel = np.exp(-(xx**2 + yy**2) / (2.0 * (sigma**2)))
+
+    kernel /= np.sum(kernel)
+    return kernel
+
+
+def bilinear_interpolate(img: np.ndarray, x: float, y: float) -> float:
+    
+    H, W = img.shape
+    x0 = int(np.floor(x))
+    y0 = int(np.floor(y))
+    x1 = x0 + 1
+    y1 = y0 + 1
+
+    if x0 < 0 or y0 < 0 or x1 >= W or y1 >= H:
+        return 0.0
+
+    wx = x - x0
+    wy = y - y0
+
+    val = (
+        (1 - wx) * (1 - wy) * img[y0, x0]
+        + wx * (1 - wy) * img[y0, x1]
+        + (1 - wx) * wy * img[y1, x0]
+        + wx * wy * img[y1, x1]
+    )
+    return float(val)
+
+def harris_detector(
+    gray: np.ndarray,
+    window_size: int = 5,
+    alpha: float = 0.04,
+    thresh_ratio: float = 0.01,
+    nms_size: int = 3,
+) -> np.ndarray:
+    
+    img = gray.astype(np.float64)
+    H, W = img.shape
+
+    # Step 1. Computing partial derivatives Ix, Iy per pixel
+    sobel_x = np.array([
+        [-1, 0, 1],
+        [-2, 0, 2],
+        [-1, 0, 1]
+    ], dtype=np.float64)
+
+    sobel_y = np.array([
+        [-1, -2, -1],
+        [ 0,  0,  0],
+        [ 1,  2,  1]
+    ], dtype=np.float64)
+
+    Ix = convolve2d(img, sobel_x)
+    Iy = convolve2d(img, sobel_y)
+
+    Ixx = Ix * Ix
+    Iyy = Iy * Iy
+    Ixy = Ix * Iy
+
+    # Step 2. Computing M at each pixel using Uniform weights w
+    Sxx = convolve2d(Ixx, gaussian_kernel(sigma = 1.0))
+    Syy = convolve2d(Iyy, gaussian_kernel(sigma = 1.0))
+    Sxy = convolve2d(Ixy, gaussian_kernel(sigma = 1.0))
+
+    # Step 3. Computing response function R
+    det_M = (Sxx * Syy) - (Sxy ** 2)
+    trace_M = Sxx + Syy
+    R = det_M - alpha * (trace_M ** 2)
+
+    # Step 4. Thresholding R
+    threshold = thresh_ratio * np.max(R)
+    corner_candidates = R > threshold
+
+    # Step 5. Non-maximum suppression (only local maxima)
+    keypoints = []
+    half = nms_size // 2
+    border = max(window_size // 2, half)
+
+    for y in range(border, H - border):
+        for x in range(border, W - border):
+            if not corner_candidates[y, x]:
+                continue
+
+            local_patch = R[y - half : y + half + 1, x - half : x + half + 1]
+            if R[y, x] == np.max(local_patch):
+                keypoints.append([x, y])
+
+    return np.array(keypoints, dtype=np.float64).reshape(-1, 2)
+
+
+def sift(
+    gray: np.ndarray,
+    num_octaves: int = 2,
+    num_scales: int = 2,
+    sigma0: float = 1.6,
+    contrast_thresh: float = 0.03,
+) -> list[dict]:
+    
+    img = gray.astype(np.float64) / 255.0
+
+    k = 2.0 ** (1.0 / num_scales)
+    num_gaussians = num_scales + 3
+
+    # Step 1. Octaves
+    gaussian_pyramid = []  
+    sigma_table = []
+
+    current_base = img.copy()
+
+    for o in range(num_octaves):
+        octave_gaussians = []
+        octave_sigmas = []
+
+        for s in range(num_gaussians):
+            sigma = sigma0 * (k**s)
+            g_kernel = gaussian_kernel(sigma)
+            blurred = convolve2d(current_base, g_kernel)
+
+            octave_gaussians.append(blurred)
+            octave_sigmas.append(sigma)
+
+        gaussian_pyramid.append(octave_gaussians)
+        sigma_table.append(octave_sigmas)
+
+        next_base_src = octave_gaussians[num_scales]
+        current_base = next_base_src[::2, ::2]
+
+    # Step 2. Computing DoG
+    dog_pyramid = []
+
+    for o in range(num_octaves):
+        octave_dogs = []
+        for s in range(num_gaussians - 1):
+            dog = gaussian_pyramid[o][s + 1] - gaussian_pyramid[o][s]
+            octave_dogs.append(dog)
+        dog_pyramid.append(octave_dogs)
+
+    # Step 3. Finding 26-neighbor and Extracting extrema
+    keypoints = []
+
+    for o in range(num_octaves):
+        dogs = dog_pyramid[o]
+        img_h, img_w = dogs[0].shape
+        scale_multiplier = 2**o 
+
+        for s in range(1, len(dogs) - 1):
+            prev_dog = dogs[s - 1]
+            curr_dog = dogs[s]
+            next_dog = dogs[s + 1]
+
+            for y in range(1, img_h - 1):
+                for x in range(1, img_w - 1):
+                    val = curr_dog[y, x]
+
+                    # 1) 대비 임계값(Contrast threshold) 검사
+                    if abs(val) <= contrast_thresh:
+                        continue
+
+                    # 2) 자신 포함 27개 추출 후 주변 26개 이웃과 비교
+                    cube = np.stack([
+                        prev_dog[y - 1 : y + 2, x - 1 : x + 2],
+                        curr_dog[y - 1 : y + 2, x - 1 : x + 2],
+                        next_dog[y - 1 : y + 2, x - 1 : x + 2],
+                    ], axis=0)  # shape: (3, 3, 3)
+
+                    # 자기 자신(중앙 [1, 1, 1])을 제외한 나머지 26개 이웃 값 모음
+                    neighbors = np.delete(cube.flatten(), 13)
+
+                    # 26개 이웃 모두보다 크거나(극대), 모두보다 작으면(극소) 극값으로 채택
+                    is_max = val > np.max(neighbors)
+                    is_min = val < np.min(neighbors)
+
+                    if is_max or is_min:
+                        keypoints.append({
+                            "x": float(x * scale_multiplier),
+                            "y": float(y * scale_multiplier),
+                            "octave": o,
+                            "scale_idx": s,
+                            "sigma": sigma_table[o][s],
+                        })
+
+    return keypoints, gaussian_pyramid
+
+
+def sift_descriptors(
+    gaussian_pyramid: list[list[np.ndarray]],
+    keypoints: list[dict],
+) -> tuple[np.ndarray, np.ndarray]:
+    
+    # Step 1. 각 옥타브/스케일 이미지의 기울기 크기(Magnitude)와 방향(Angle) 미리 계산
+    grad_mag_pyramid = []
+    grad_ori_pyramid = []
+
+    for o in range(len(gaussian_pyramid)):
+        mag_list = []
+        ori_list = []
+        for s in range(len(gaussian_pyramid[o])):
+            L = gaussian_pyramid[o][s]
+            Lx = np.zeros_like(L)
+            Ly = np.zeros_like(L)
+            Lx[:, 1:-1] = (L[:, 2:] - L[:, :-2]) * 0.5
+            Ly[1:-1, :] = (L[2:, :] - L[:-2, :]) * 0.5
+
+            mag = np.sqrt(Lx**2 + Ly**2)
+            ori = np.degrees(np.arctan2(Ly, Lx)) % 360.0
+
+            mag_list.append(mag)
+            ori_list.append(ori)
+        grad_mag_pyramid.append(mag_list)
+        grad_ori_pyramid.append(ori_list)
+
+    valid_xy = []
+    descriptors = []
+
+    for kp in keypoints:
+        o = kp["octave"]
+        s = kp["scale_idx"]
+        scale_multiplier = 2**o
+
+        kx = kp["x"] / scale_multiplier
+        ky = kp["y"] / scale_multiplier
+
+        mag_img = grad_mag_pyramid[o][s]
+        ori_img = grad_ori_pyramid[o][s]
+        H, W = mag_img.shape
+
+        if kx < 12 or kx >= W - 12 or ky < 12 or ky >= H - 12:
+            continue
+
+    # Step 2. 36-bin 기울기 히스토그램에서 주 방향(Dominant Orientation) 추출
+    
+        hist_36 = np.zeros(36, dtype=np.float64)
+
+        for dy in range(-8, 8):
+            for dx in range(-8, 8):
+                px = int(round(kx + dx))
+                py = int(round(ky + dy))
+
+                m = mag_img[py, px]
+                angle = ori_img[py, px]
+
+                bin_idx = int(np.floor(angle / 10.0)) % 36
+                hist_36[bin_idx] += m
+
+        dominant_bin = int(np.argmax(hist_36))
+        dominant_angle = (dominant_bin + 0.5) * 10.0
+
+    # Step 3. 주 방향으로 회전된 16x16 윈도우에서 4x4 셀별 8-bin 히스토그램 계산
+        theta_rad = np.radians(dominant_angle)
+        cos_t = np.cos(theta_rad)
+        sin_t = np.sin(theta_rad)
+
+        cell_histograms = np.zeros((4, 4, 8), dtype=np.float64)
+
+        for r in range(16):
+            for c in range(16):
+                u = c - 7.5
+                v = r - 7.5
+
+                rot_x = kx + (u * cos_t - v * sin_t)
+                rot_y = ky + (u * sin_t + v * cos_t)
+
+                m = bilinear_interpolate(mag_img, rot_x, rot_y)
+                ori = bilinear_interpolate(ori_img, rot_x, rot_y)
+
+                rel_angle = (ori - dominant_angle) % 360.0
+
+                cell_r = r // 4
+                cell_c = c // 4
+                bin_8 = int(np.floor(rel_angle / 45.0)) % 8
+
+                cell_histograms[cell_r, cell_c, bin_8] += m
+
+        desc = cell_histograms.flatten()
+
+        norm = np.linalg.norm(desc)
+        if norm > 1e-8:
+            desc = desc / norm
+        else:
+            continue
+
+        valid_xy.append([kp["x"], kp["y"]])
+        descriptors.append(desc)
+
+    if len(descriptors) == 0:
+        return np.zeros((0, 2), dtype=np.float64), np.zeros((0, 128), dtype=np.float64)
+
+    return np.array(valid_xy, dtype=np.float64), np.array(descriptors, dtype=np.float64)
+
+
+def match(
+    desc_a: np.ndarray,
+    desc_b: np.ndarray,
+    ratio_thresh: float | None = 0.75,
+) -> np.ndarray:
+    
+    if len(desc_a) == 0 or len(desc_b) == 0:
+        return np.zeros((0, 2), dtype=int)
+    if ratio_thresh is not None and len(desc_b) < 2:
+        return np.zeros((0, 2), dtype=int)
+
+    matches = []
+
+    # Step 1. 첫 번째 이미지의 각 기술자 f_i에 대해 두 번째 이미지와의 거리 계산
+    for i in range(len(desc_a)):
+        f_i = desc_a[i]  # shape: (128,)
+
+        dists = np.linalg.norm(desc_b - f_i, axis=1)
+
+    # Step 2. 가장 가까운 1순위(closest)와 2순위(second closest) 탐색
+        sorted_indices = np.argsort(dists)
+        best_idx = int(sorted_indices[0])
+        d1 = dists[best_idx]  # 1순위 거리: ||f_i - f'_1||
+
+        if ratio_thresh is None:
+            matches.append([i, best_idx])
+            continue
+
+        second_idx = int(sorted_indices[1])
+        d2 = dists[second_idx]  # 2순위 거리: ||f_i - f'_2||
+
+    # Step 3. Lowe's Ratio Test 적용
+        if d2 > 1e-12 and (d1 / d2) < ratio_thresh:
+            matches.append([i, best_idx])
+
+    return np.array(matches, dtype=int).reshape(-1, 2)
+
+
+def normalize_points(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    
+    centroid = np.mean(pts, axis=0)
+    shifted = pts - centroid
+
+    mean_dist = np.mean(np.linalg.norm(shifted, axis=1))
+    scale = np.sqrt(2.0) / max(mean_dist, 1e-12)
+
+    T = np.array([
+        [scale, 0.0, -scale * centroid[0]],
+        [0.0, scale, -scale * centroid[1]],
+        [0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+
+    ones = np.ones((len(pts), 1), dtype=np.float64)
+    pts_h = np.hstack([pts, ones])          
+    norm_pts_h = (T @ pts_h.T).T            
+
+    return norm_pts_h[:, :2], T
+
+
+def homography_dlt(src_pts: np.ndarray, dst_pts: np.ndarray) -> np.ndarray:
+    
+    # Step 1. 정규화
+    norm_src, T1 = normalize_points(src_pts)
+    norm_dst, T2 = normalize_points(dst_pts)
+
+    n = len(src_pts)
+    A = np.zeros((2 * n, 9), dtype=np.float64)
+
+    # Step 2. 2n x 9 행렬 A 구성
+    for i in range(n):
+        x, y = norm_src[i]
+        xp, yp = norm_dst[i]
+
+        A[2 * i] = [x, y, 1.0, 0.0, 0.0, 0.0, -x * xp, -y * xp, -xp]
+        A[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -x * yp, -y * yp, -yp]
+
+    # Step 3. Ah = 0 을 만족하는 해 h 구하기
+    _, _, Vt = np.linalg.svd(A)
+    h = Vt[-1]
+    H_norm = h.reshape(3, 3)
+
+    # Step 4. 정규화 역변환: H = T2^(-1) @ H_norm @ T1
+    H = np.linalg.inv(T2) @ H_norm @ T1
+
+    # Step 5. 자유도 8에 맞춰 마지막 원소 H[2, 2]가 1이 되도록 스케일링
+    if abs(H[2, 2]) > 1e-12:
+        H = H / H[2, 2]
+
+    return H
+
+
+def homography_ransac(
+    pts_a: np.ndarray,
+    pts_b: np.ndarray,
+    matches: np.ndarray,
+    num_iters: int = 1000,
+    reproj_thresh: float = 3.0,
+    seed: int = 42,
+) -> tuple[np.ndarray | None, np.ndarray]:
+    
+    num_matches = len(matches)
+    if num_matches < 4:
+        return None, np.zeros(num_matches, dtype=bool)
+
+    src_pts = pts_a[matches[:, 0]]  # (K, 2)
+    dst_pts = pts_b[matches[:, 1]]  # (K, 2)
+
+    src_h = np.hstack([src_pts, np.ones((num_matches, 1), dtype=np.float64)])
+
+    rng = np.random.default_rng(seed)
+    best_inliers = np.zeros(num_matches, dtype=bool)
+    best_inlier_count = 0
+
+    # RANSAC
+    for _ in range(num_iters):
+        # Step 1. 무작위로 4개의 매칭 쌍 선택
+        sample_idx = rng.choice(num_matches, size=4, replace=False)
+
+        # Step 2. 선택된 4쌍으로 후보 호모그래피 H 계산
+        H_cand = homography_dlt(src_pts[sample_idx], dst_pts[sample_idx])
+
+        # Step 3. 모든 매칭점에 대해 재투영 오차 계산 및 평가
+        proj_h = (H_cand @ src_h.T).T  # (K, 3)
+
+        w = proj_h[:, 2]
+        valid_w = np.abs(w) > 1e-12
+        if not np.all(valid_w):
+            continue
+
+        proj_xy = proj_h[:, :2] / w[:, None]
+
+        errors = np.linalg.norm(proj_xy - dst_pts, axis=1)
+        inliers = errors < reproj_thresh
+        inlier_count = int(np.sum(inliers))
+
+        if inlier_count > best_inlier_count:
+            best_inlier_count = inlier_count
+            best_inliers = inliers
+
+    # Step 4. 최다 인라이어 집합 전체를 사용하여 최종 H 재피팅(Refitting)
+    if best_inlier_count >= 4:
+        best_H = homography_dlt(src_pts[best_inliers], dst_pts[best_inliers])
+        proj_h = (best_H @ src_h.T).T
+        proj_xy = proj_h[:, :2] / proj_h[:, 2:3]
+        best_inliers = np.linalg.norm(proj_xy - dst_pts, axis=1) < reproj_thresh
+    else:
+        best_H = None
+
+    return best_H, best_inliers
+
+
+def pairwise_homographies(
+    gray_images: list[np.ndarray],
+    ratio_thresh: float = 0.75,
+    num_iters: int = 1000,
+    reproj_thresh: float = 3.0,
+) -> list[np.ndarray]:
+    
+    num_imgs = len(gray_images)
+    if num_imgs < 2:
+        return []
+
+    # step 1. 모든 프레임의 특징점과 SIFT 기술자를 한 번씩만 추출
+    all_xy = []
+    all_desc = []
+    for gray in gray_images:
+        kps, pyr = sift(gray)
+        xy, desc = sift_descriptors(pyr, kps)
+        all_xy.append(xy)
+        all_desc.append(desc)
+
+    # step 2. 인접 프레임 쌍 (i, i+1) 매칭 및 RANSAC 호모그래피 추정
+    pairwise_H = []
+    for i in range(num_imgs - 1):
+        matches = match(all_desc[i], all_desc[i + 1], ratio_thresh=ratio_thresh)
+        H_i_to_next, inliers = homography_ransac(
+            all_xy[i],
+            all_xy[i + 1],
+            matches,
+            num_iters=num_iters,
+            reproj_thresh=reproj_thresh,
+        )
+
+        if H_i_to_next is None:
+            raise RuntimeError(f"프레임 {i}와 {i+1} 사이의 호모그래피 추정에 실패했습니다 (매칭/인라이어 부족).")
+
+        print(f"[Pair {i} -> {i+1}] 매칭: {len(matches)}쌍 | 인라이어: {np.sum(inliers)}쌍")
+        pairwise_H.append(H_i_to_next)
+
+    return pairwise_H
+
+
+def chain_homographies(
+    pairwise_H: list[np.ndarray],
+    ref_idx: int | None = None,
+) -> list[np.ndarray]:
+    
+    num_imgs = len(pairwise_H) + 1
+    if ref_idx is None:
+        ref_idx = num_imgs // 2
+
+    if not (0 <= ref_idx < num_imgs):
+        raise ValueError(f"ref_idx({ref_idx})는 0 이상 {num_imgs - 1} 이하여야 합니다.")
+
+    H_to_ref_list = [None] * num_imgs
+
+    H_to_ref_list[ref_idx] = np.eye(3, dtype=np.float64)
+
+    for i in range(ref_idx - 1, -1, -1):
+        H_chained = H_to_ref_list[i + 1] @ pairwise_H[i]
+        if abs(H_chained[2, 2]) > 1e-12:
+            H_chained /= H_chained[2, 2]
+        H_to_ref_list[i] = H_chained
+
+    for i in range(ref_idx + 1, num_imgs):
+        H_inv = np.linalg.inv(pairwise_H[i - 1])
+        H_chained = H_to_ref_list[i - 1] @ H_inv
+        if abs(H_chained[2, 2]) > 1e-12:
+            H_chained /= H_chained[2, 2]
+        H_to_ref_list[i] = H_chained
+
+    return H_to_ref_list
+
+def panorama_canvas(
+    images: list[np.ndarray],
+    H_to_ref_list: list[np.ndarray],
+) -> tuple[int, int, list[np.ndarray]]:
+    
+    all_corners = []
+
+    for img, H in zip(images, H_to_ref_list):
+        h, w = img.shape[:2]
+        
+        corners = np.array([
+            [0.0,   0.0,   1.0],
+            [w - 1, 0.0,   1.0],
+            [w - 1, h - 1, 1.0],
+            [0.0,   h - 1, 1.0],
+        ], dtype=np.float64)
+
+        warped_corners = (H @ corners.T).T
+        warped_xy = warped_corners[:, :2] / warped_corners[:, 2:3]
+        all_corners.append(warped_xy)
+
+    all_corners = np.vstack(all_corners)
+
+    min_x = int(np.floor(np.min(all_corners[:, 0])))
+    min_y = int(np.floor(np.min(all_corners[:, 1])))
+    max_x = int(np.ceil(np.max(all_corners[:, 0])))
+    max_y = int(np.ceil(np.max(all_corners[:, 1])))
+
+    canvas_w = max_x - min_x + 1
+    canvas_h = max_y - min_y + 1
+
+    
+    T_offset = np.array([
+        [1.0, 0.0, -min_x],
+        [0.0, 1.0, -min_y],
+        [0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+
+    H_canvas_list = []
+    for H in H_to_ref_list:
+        H_c = T_offset @ H
+        if abs(H_c[2, 2]) > 1e-12:
+            H_c /= H_c[2, 2]
+        H_canvas_list.append(H_c)
+
+    return canvas_w, canvas_h, H_canvas_list
+
+
+def warp_forward(
+    src_img: np.ndarray,
+    H: np.ndarray,
+    canvas_shape: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    
+    canvas_h, canvas_w = canvas_shape
+    src_h, src_w = src_img.shape[:2]
+
+    if src_img.ndim == 3:
+        warped = np.zeros((canvas_h, canvas_w, src_img.shape[2]), dtype=np.float64)
+    else:
+        warped = np.zeros((canvas_h, canvas_w), dtype=np.float64)
+
+    valid_mask = np.zeros((canvas_h, canvas_w), dtype=bool)
+
+    
+    for y in range(src_h):
+        for x in range(src_w):
+            # p' = H @ p (Slide 31)
+            dst_h = H @ np.array([x, y, 1.0], dtype=np.float64)
+            if abs(dst_h[2]) < 1e-12:
+                continue
+
+            dx = int(round(dst_h[0] / dst_h[2]))
+            dy = int(round(dst_h[1] / dst_h[2]))
+
+            
+            if 0 <= dx < canvas_w and 0 <= dy < canvas_h:
+                warped[dy, dx] = src_img[y, x]
+                valid_mask[dy, dx] = True
+
+    return warped, valid_mask
+
+
+def warp_inverse(
+    src_img: np.ndarray,
+    H: np.ndarray,
+    canvas_shape: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    
+    canvas_h, canvas_w = canvas_shape
+    src_h, src_w = src_img.shape[:2]
+    src_float = src_img.astype(np.float64)
+
+    
+    H_inv = np.linalg.inv(H)
+
+    
+    xx, yy = np.meshgrid(np.arange(canvas_w, dtype=np.float64),
+                         np.arange(canvas_h, dtype=np.float64))
+    ones = np.ones_like(xx)
+
+    
+    grid_h = np.stack([xx.ravel(), yy.ravel(), ones.ravel()], axis=0)
+    src_coords_h = H_inv @ grid_h
+
+    w = src_coords_h[2]
+    src_x = (src_coords_h[0] / w).reshape(canvas_h, canvas_w)
+    src_y = (src_coords_h[1] / w).reshape(canvas_h, canvas_w)
+
+    
+    x0 = np.floor(src_x).astype(int)
+    y0 = np.floor(src_y).astype(int)
+    x1 = x0 + 1
+    y1 = y0 + 1
+
+    
+    valid_mask = (x0 >= 0) & (y0 >= 0) & (x1 < src_w) & (y1 < src_h)
+
+   
+    x0_c = np.clip(x0, 0, src_w - 1)
+    x1_c = np.clip(x1, 0, src_w - 1)
+    y0_c = np.clip(y0, 0, src_h - 1)
+    y1_c = np.clip(y1, 0, src_h - 1)
+
+    
+    wx = src_x - x0
+    wy = src_y - y0
+
+    w_tl = (1.0 - wx) * (1.0 - wy)  
+    w_tr = wx * (1.0 - wy)          
+    w_bl = (1.0 - wx) * wy          
+    w_br = wx * wy                  
+
+    if src_img.ndim == 3:
+        w_tl = w_tl[:, :, None]
+        w_tr = w_tr[:, :, None]
+        w_bl = w_bl[:, :, None]
+        w_br = w_br[:, :, None]
+        warped = np.zeros((canvas_h, canvas_w, src_img.shape[2]), dtype=np.float64)
+    else:
+        warped = np.zeros((canvas_h, canvas_w), dtype=np.float64)
+
+    
+    interpolated = (
+        w_tl * src_float[y0_c, x0_c]
+        + w_tr * src_float[y0_c, x1_c]
+        + w_bl * src_float[y1_c, x0_c]
+        + w_br * src_float[y1_c, x1_c]
+    )
+
+    warped[valid_mask] = interpolated[valid_mask]
+    return warped, valid_mask
+
+
+def make_feather_alpha_mask(img_shape: tuple[int, int]) -> np.ndarray:
+    
+    h, w = img_shape[:2]
+    
+    y_dist = np.minimum(np.arange(h), np.arange(h - 1, -1, -1)) / (h / 2.0)
+    x_dist = np.minimum(np.arange(w), np.arange(w - 1, -1, -1)) / (w / 2.0)
+
+    alpha = np.outer(y_dist, x_dist)
+    
+    return np.clip(alpha, 1e-4, 1.0)
+
+
+def stitch_panorama(
+    images: list[np.ndarray],
+    H_to_ref_list: list[np.ndarray],
+    warp_mode: str = "inverse",
+    blend_mode: str = "alpha",
+) -> np.ndarray:
+    
+    canvas_w, canvas_h, H_canvas_list = panorama_canvas(images, H_to_ref_list)
+    canvas_shape = (canvas_h, canvas_w)
+    is_color = images[0].ndim == 3
+
+    if is_color:
+        acc_image = np.zeros((canvas_h, canvas_w, images[0].shape[2]), dtype=np.float64)
+    else:
+        acc_image = np.zeros((canvas_h, canvas_w), dtype=np.float64)
+
+    acc_weight = np.zeros((canvas_h, canvas_w), dtype=np.float64)
+
+    for img, H_c in zip(images, H_canvas_list):
+        if warp_mode == "inverse":
+            warped_img, valid_mask = warp_inverse(img, H_c, canvas_shape)
+        elif warp_mode == "forward":
+            warped_img, valid_mask = warp_forward(img, H_c, canvas_shape)
+        else:
+            raise ValueError("warp_mode는 'inverse' 또는 'forward'여야 합니다.")
+
+        if blend_mode == "alpha":
+            
+            src_alpha = make_feather_alpha_mask(img.shape)
+            if warp_mode == "inverse":
+                warped_alpha, _ = warp_inverse(src_alpha, H_c, canvas_shape)
+            else:
+                warped_alpha, _ = warp_forward(src_alpha, H_c, canvas_shape)
+
+            weight = np.where(valid_mask, warped_alpha, 0.0)
+
+            if is_color:
+                acc_image += warped_img * weight[:, :, None]
+            else:
+                acc_image += warped_img * weight
+            acc_weight += weight
+
+        elif blend_mode == "overwrite":
+            acc_image[valid_mask] = warped_img[valid_mask]
+            acc_weight[valid_mask] = 1.0
+        else:
+            raise ValueError("blend_mode는 'alpha' 또는 'overwrite'여야 합니다.")
+
+    nonzero = acc_weight > 1e-8
+    if is_color:
+        acc_image[nonzero] /= acc_weight[nonzero, None]
+    else:
+        acc_image[nonzero] /= acc_weight[nonzero]
+
+    return np.clip(acc_image, 0, 255).astype(np.uint8)
