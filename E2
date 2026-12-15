@@ -59,7 +59,6 @@ def run_e2(
         matches = match(desc0, desc1, ratio_thresh=ratio)
         num_matches = len(matches)
 
-        # 인라이어 비율을 안정적으로 측정하기 위해 충분한 반복 횟수(2000회)로 RANSAC 실행
         _, inlier_mask = homography_ransac(
             xy0,
             xy1,
