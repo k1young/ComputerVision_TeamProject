@@ -1,0 +1,193 @@
+import glob
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from pipeline import (
+    sift,
+    sift_descriptors,
+    match,
+    homography_ransac,
+    chain_homographies,
+    panorama_canvas,
+    stitch_panorama,
+)
+
+
+def compute_warped_area_ratio(img_shape: tuple[int, int], H: np.ndarray) -> float:
+    """
+    단일 호모그래피 H 적용 후 이미지 사각형 면적이 원본 대비 몇 배로 변했는지 계산
+    - 정상 패닝/회전이면 0.8 ~ 1.5 수준, 원근 성분이 폭주(소실점 근접)하면 수십~수백 배로 발산
+    """
+    h, w = img_shape[:2]
+    corners = np.array([
+        [0.0,   0.0,   1.0],
+        [w - 1, 0.0,   1.0],
+        [w - 1, h - 1, 1.0],
+        [0.0,   h - 1, 1.0],
+    ], dtype=np.float64)
+
+    proj_h = (H @ corners.T).T
+    if np.any(proj_h[:, 2] <= 1e-6):
+        return float("inf")  # 키랄리티(Chirality) 붕괴: 꼭짓점이 카메라 평면 뒤로 넘어감
+
+    pts = proj_h[:, :2] / proj_h[:, 2:3]
+    # 신발끈 공식(Shoelace formula)으로 투영 사각형 면적 계산
+    x, y = pts[:, 0], pts[:, 1]
+    warped_area = 0.5 * abs(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1)))
+    orig_area = float(h * w)
+    return warped_area / orig_area
+
+
+def draw_pair_match_strip(
+    img_a: np.ndarray,
+    img_b: np.ndarray,
+    xy_a: np.ndarray,
+    xy_b: np.ndarray,
+    matches: np.ndarray,
+    inliers: np.ndarray,
+) -> np.ndarray:
+    """
+    인접 프레임 쌍의 인라이어(초록) 및 아웃라이어(빨강) 매칭 시각화 이미지 생성
+    """
+    h1, w1 = img_a.shape[:2]
+    h2, w2 = img_b.shape[:2]
+    canvas = np.zeros((max(h1, h2), w1 + w2, 3), dtype=np.uint8)
+    canvas[:h1, :w1] = cv2.cvtColor(img_a, cv2.COLOR_BGR2RGB)
+    canvas[:h2, w1:] = cv2.cvtColor(img_b, cv2.COLOR_BGR2RGB)
+
+    for (idx_a, idx_b), is_inl in zip(matches, inliers):
+        pt1 = tuple(np.round(xy_a[idx_a]).astype(int))
+        pt2 = tuple(np.round(xy_b[idx_b]).astype(int) + np.array([w1, 0]))
+        color = (0, 230, 0) if is_inl else (230, 40, 40)
+        cv2.line(canvas, pt1, pt2, color, 2 if is_inl else 1)
+
+    return canvas
+
+
+def run_e9(
+    frame_pattern: str = "set2_frames/frame_*.jpg",
+    max_frames: int = 5,
+):
+    paths = sorted(glob.glob(frame_pattern))[:max_frames]
+    if len(paths) < 2:
+        raise FileNotFoundError(f"Set 2 프레임을 찾을 수 없습니다: {frame_pattern}")
+
+    color_imgs = [cv2.imread(p) for p in paths]
+    gray_imgs = [cv2.cvtColor(im, cv2.COLOR_BGR2GRAY) for im in color_imgs]
+    n = len(color_imgs)
+    print(f"Set 2 로드 완료: 총 {n}장 ({paths[0]} ~ {paths[-1]})\n")
+
+    # 1. Set 1과 동일한 기본 SIFT 파라미터로 특징점 및 기술자 추출
+    all_xy = []
+    all_desc = []
+    for i, g in enumerate(gray_imgs):
+        kps, pyr = sift(g, num_octaves=2, num_scales=2, contrast_thresh=0.03)
+        xy, desc = sift_descriptors(pyr, kps)
+        all_xy.append(xy)
+        all_desc.append(desc)
+        print(f"  - Frame {i:03d}: 검출 특징점 {len(kps)}개 -> 유효 SIFT 기술자 {len(xy)}개")
+
+    # 2. 인접 쌍별 매칭 및 RANSAC 호모그래피 추정 + 붕괴 지점 진단
+    pairwise_H = []
+    pair_vis_list = []
+
+    md_lines = [
+        "| 프레임 쌍 (Pair) | 특징점 수 (A / B) | 전체 매칭 | 인라이어 수 (비율) | 원근 왜곡 크기 ($\\sqrt{h_{20}^2+h_{21}^2}$) | 투영 면적 배율 | 상태 진단 |",
+        "| :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+    ]
+
+    for i in range(n - 1):
+        matches = match(all_desc[i], all_desc[i + 1], ratio_thresh=0.75)
+        H_pair, inliers = homography_ransac(
+            all_xy[i],
+            all_xy[i + 1],
+            matches,
+            num_iters=1000,
+            reproj_thresh=3.0,
+            seed=42,
+        )
+
+        num_m = len(matches)
+        num_inl = int(np.sum(inliers))
+        inl_ratio = (num_inl / num_m * 100.0) if num_m > 0 else 0.0
+
+        vis_img = draw_pair_match_strip(
+            color_imgs[i], color_imgs[i + 1], all_xy[i], all_xy[i + 1], matches, inliers
+        )
+        pair_vis_list.append((f"Pair {i} -> {i+1}", num_inl, num_m, vis_img))
+
+        if H_pair is None or num_inl < 4:
+            status = "붕괴 (인라이어 4쌍 미만으로 추정 불가)"
+            md_lines.append(
+                f"| **Pair {i} → {i+1}** | {len(all_xy[i])} / {len(all_xy[i+1])} | {num_m}쌍 | "
+                f"**{num_inl}쌍 ({inl_ratio:.1f}%)** | N/A | N/A | {status} |"
+            )
+            # 파이프라인 강제 진행을 위해 항등행렬 대체 후 기록
+            pairwise_H.append(np.eye(3, dtype=np.float64))
+            continue
+
+        persp_mag = float(np.hypot(H_pair[2, 0], H_pair[2, 1]))
+        area_ratio = compute_warped_area_ratio(gray_imgs[i].shape, H_pair)
+
+        if not np.isfinite(area_ratio) or area_ratio > 5.0 or area_ratio < 0.2:
+            status = "붕괴 (원근 성분 폭주 / 사다리꼴 극단 왜곡)"
+        elif num_inl < 10 or inl_ratio < 15.0:
+            status = "불안정 (인라이어 부족으로 오정합/뒤틀림)"
+        else:
+            status = "정상 정합"
+
+        area_str = f"{area_ratio:.2f}x" if np.isfinite(area_ratio) else "발산 (Inf)"
+        md_lines.append(
+            f"| **Pair {i} → {i+1}** | {len(all_xy[i])} / {len(all_xy[i+1])} | {num_m}쌍 | "
+            f"**{num_inl}쌍 ({inl_ratio:.1f}%)** | {persp_mag:.2e} | {area_str} | {status} |"
+        )
+        pairwise_H.append(H_pair)
+
+    table_text = "\n".join(md_lines)
+    print("\n[E9: Set 2 프레임 쌍별 파이프라인 단계 진단 표]\n")
+    print(table_text)
+    with open("e9_diagnosis_table.md", "w", encoding="utf-8") as f:
+        f.write(table_text + "\n")
+
+    # 3. 쌍별 매칭 시각화 그림 저장 (e9_set2_pair_matches.png)
+    fig, axes = plt.subplots(len(pair_vis_list), 1, figsize=(14, 4.2 * len(pair_vis_list)))
+    if len(pair_vis_list) == 1:
+        axes = [axes]
+    for ax, (p_title, n_inl, n_m, v_img) in zip(axes, pair_vis_list):
+        ax.imshow(v_img)
+        ax.set_title(f"[Set 2] {p_title} — Inliers: {n_inl} / {n_m}", fontsize=12, fontweight="bold")
+        ax.axis("off")
+    plt.tight_layout()
+    plt.savefig("e9_set2_pair_matches.png", dpi=180, bbox_inches="tight")
+    plt.close()
+
+    # 4. Set 2 전체 호모그래피 Chaining 및 스티칭 이미지 생성
+    ref_idx = n // 2
+    H_to_ref = chain_homographies(pairwise_H, ref_idx=ref_idx)
+    canvas_w, canvas_h, _ = panorama_canvas(color_imgs, H_to_ref)
+    print(f"\n계산된 Set 2 파노라마 캔버스 크기: {canvas_w} x {canvas_h} (기준 프레임: {ref_idx}번)")
+
+    # 원근 붕괴로 캔버스가 8000px 이상 폭발할 경우 메모리 에러 방지를 위해 출력 해상도 스케일링 적용
+    MAX_DIM = 6000
+    if canvas_w > MAX_DIM or canvas_h > MAX_DIM:
+        scale_down = MAX_DIM / max(canvas_w, canvas_h)
+        print(
+            f"[경고] 원근 왜곡 폭주로 캔버스가 비정상 팽창({canvas_w}x{canvas_h})하여 "
+            f"시각화를 위해 {scale_down:.3f}배 축소 투영합니다."
+        )
+        S_down = np.array([
+            [scale_down, 0.0, 0.0],
+            [0.0, scale_down, 0.0],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        H_to_ref_safe = [S_down @ H for H in H_to_ref]
+    else:
+        H_to_ref_safe = H_to_ref
+
+    pano_set2 = stitch_panorama(color_imgs, H_to_ref_safe, warp_mode="inverse", blend_mode="alpha")
+    cv2.imwrite("e9_set2_panorama.jpg", pano_set2)
+    print("Set 2 스티칭 결과 이미지 저장 완료: e9_set2_panorama.jpg")
+
+
+if __name__ == "__main__":
+    run_e9(frame_pattern="set2_frames/frame_*.jpg", max_frames=5)
