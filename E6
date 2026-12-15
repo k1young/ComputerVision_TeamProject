@@ -16,24 +16,11 @@ def blend_two_images_with_band(
     valid2: np.ndarray,
     band_width: float | None,
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int]]]:
-    """
-    겹치는 영역의 중앙선을 기준으로 band_width(px)에 걸쳐 alpha가 1 -> 0으로 선형 감소하는
-    alpha * I_1 + (1 - alpha) * I_2 블렌딩 수행
-
-    Args:
-        warped1, valid1: 첫 번째 이미지 워핑 결과 및 유효 마스크
-        warped2, valid2: 두 번째 이미지 워핑 결과 및 유효 마스크
-        band_width: 블렌딩 폭 (0, 10, 50, 200 px) 또는 None (겹치는 영역 전체 Full Overlap)
-
-    Returns:
-        blended: 합성된 uint8 컬러 이미지
-        alpha_map: 전체 캔버스에 대한 alpha 가중치 맵 (0.0 ~ 1.0)
-        seam_coords: 겹침 영역 중앙선 (y, x_mid) 좌표 리스트
-    """
+    
     H, W = valid1.shape
     alpha_map = np.zeros((H, W), dtype=np.float64)
 
-    # 1. 단독 영역 기본 설정
+    
     only1 = valid1 & (~valid2)
     only2 = valid2 & (~valid1)
     overlap = valid1 & valid2
@@ -43,7 +30,7 @@ def blend_two_images_with_band(
 
     seam_coords = []
 
-    # 2. 겹치는 영역(overlap) 행(row)별 중앙 기준 선형 alpha 램프 계산
+    
     for y in range(H):
         ov_xs = np.where(overlap[y])[0]
         if len(ov_xs) == 0:
@@ -55,20 +42,16 @@ def blend_two_images_with_band(
         seam_coords.append((y, int(round(x_mid))))
 
         if band_width is None:
-            # 수업에서 배운 방식: 겹치는 영역 전체 폭(x_left ~ x_right)에 걸쳐 1 -> 0 선형 감소
             ov_span = max(float(x_right - x_left), 1.0)
             alpha_vals = (x_right - ov_xs) / ov_span
         elif band_width <= 0:
-            # 폭 0 px (Hard Seam): 중앙 기준 왼쪽은 I_1(1.0), 오른쪽은 I_2(0.0)만 사용
             alpha_vals = np.where(ov_xs <= x_mid, 1.0, 0.0)
         else:
-            # 지정된 폭(band_width px)에 걸쳐 중앙 기준으로 1 -> 0 선형 감소
             dx = ov_xs - x_mid
             alpha_vals = 0.5 - (dx / float(band_width))
 
         alpha_map[y, ov_xs] = np.clip(alpha_vals, 0.0, 1.0)
 
-    # 3. alpha * I_1 + (1 - alpha) * I_2 합성
     a_3d = alpha_map[:, :, None]
     blended_f = a_3d * warped1 + (1.0 - a_3d) * warped2
     blended = np.clip(blended_f, 0, 255).astype(np.uint8)
@@ -85,22 +68,15 @@ def evaluate_seam_and_ghosting(
     alpha_map: np.ndarray,
     seam_coords: list[tuple[int, int]],
 ) -> tuple[float, float, float]:
-    """
-    이음새 가시성(Seam Visibility)과 고스팅 현상(Ghosting) 정량 지표 계산
-    1. seam_jump: 겹침 중앙선 바로 좌우(-1px vs +1px)의 밝기 불연속성(단차) 평균
-    2. mixed_ratio: 겹치는 영역 중 실제 두 이미지가 섞이는(0.01 < alpha < 0.99) 픽셀 비율(%)
-    3. sharpness_drop: 두 영상 혼합으로 인한 고주파 엣지(Laplacian 분산) 저하율(%) -> 고스팅/블러 지표
-    """
+    
     gray_blend = cv2.cvtColor(blended, cv2.COLOR_BGR2GRAY).astype(np.float64)
     gray1 = cv2.cvtColor(np.clip(warped1, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float64)
     gray2 = cv2.cvtColor(np.clip(warped2, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float64)
 
-    # 1) 중앙 이음새 밝기 단차 (Seam Jump)
     H, W = gray_blend.shape
     jumps = []
     for y, xm in seam_coords:
         if 2 <= xm < W - 2:
-            # 블렌딩 결과의 중앙선 좌우 차이와 원본 자체의 자연 기울기 차이를 보정해 순수 단차 측정
             diff_blend = abs(gray_blend[y, xm + 1] - gray_blend[y, xm - 1])
             diff_orig = 0.5 * (
                 abs(gray1[y, xm + 1] - gray1[y, xm - 1])
@@ -109,12 +85,10 @@ def evaluate_seam_and_ghosting(
             jumps.append(max(0.0, diff_blend - diff_orig))
     seam_jump = float(np.mean(jumps)) if jumps else 0.0
 
-    # 2) 실제 혼합(0.01 < alpha < 0.99) 픽셀 비율 (고스팅 발생 가능 영역 비중)
     overlap = valid1 & valid2
     mixed_mask = overlap & (alpha_map > 0.01) & (alpha_map < 0.99)
     mixed_ratio = (np.sum(mixed_mask) / max(np.sum(overlap), 1)) * 100.0
 
-    # 3) 겹치는 영역 내 선명도 저하율 (Laplacian Variance Drop -> 이중상/고스팅 정도)
     lap_blend = cv2.Laplacian(gray_blend, cv2.CV_64F)[overlap]
     lap_ref = 0.5 * (
         np.var(cv2.Laplacian(gray1, cv2.CV_64F)[overlap])
@@ -177,7 +151,7 @@ def run_e6(
             ref_seams = seam_coords
 
     table_text = "\n".join(md_lines)
-    print("\n[E6: 블렌딩 폭에 따른 이음새 가시성 및 고스팅 현상 비교]\n")
+    print("\n[E6: 블렌딩 폭에 따른 이음새 및 고스팅 비교]\n")
     print(table_text)
     with open("e6_table.md", "w", encoding="utf-8") as f:
         f.write(table_text + "\n")
@@ -207,7 +181,7 @@ def run_e6(
     plt.tight_layout()
     plt.savefig("e6_comparison.png", dpi=200, bbox_inches="tight")
     plt.close()
-    print("\n비교 그림 저장 완료: e6_comparison.png / 표 저장 완료: e6_table.md")
+    print("\n그림: e6_comparison.png / 표: e6_table.md")
 
 
 if __name__ == "__main__":
