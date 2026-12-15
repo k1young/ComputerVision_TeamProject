@@ -18,7 +18,7 @@ def run_e4(
     gray0 = cv2.cvtColor(img0, cv2.COLOR_BGR2GRAY)
     gray1 = cv2.cvtColor(img1, cv2.COLOR_BGR2GRAY)
 
-    # 1. 두 프레임의 SIFT 특징점, 기술자 추출 및 매칭 (1회 수행 후 고정)
+    # 1. 두 프레임의 SIFT 특징점, 기술자 추출 및 매칭
     kps0, pyr0 = sift(gray0, num_octaves=2, num_scales=2, contrast_thresh=0.02)
     xy0, desc0 = sift_descriptors(pyr0, kps0)
 
@@ -41,7 +41,6 @@ def run_e4(
         for tau in thresh_list:
             inlier_counts = []
 
-            # 서로 다른 난수 시드(0 ~ 9)로 10회 독립 실행
             for run_idx in range(num_runs):
                 _, inliers = homography_ransac(
                     xy0,
