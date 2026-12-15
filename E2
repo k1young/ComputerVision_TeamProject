@@ -1,0 +1,90 @@
+import cv2
+import numpy as np
+from pipeline import (
+    sift,
+    sift_descriptors,
+    match,
+    homography_ransac,
+)
+
+
+def compute_required_ransac_iters(inlier_ratio: float, sample_size: int = 4, confidence: float = 0.99) -> int | float:
+    """
+    인라이어 비율(w)에 따른 이론적 최소 RANSAC 반복 횟수 N 계산
+    N = log(1 - p) / log(1 - w^s)
+    """
+    if inlier_ratio <= 0.0:
+        return float("inf")
+    if inlier_ratio >= 1.0:
+        return 1
+
+    prob_all_inliers = inlier_ratio ** sample_size
+    if prob_all_inliers < 1e-12:
+        return float("inf")
+
+    n_iters = np.log(1.0 - confidence) / np.log(1.0 - prob_all_inliers)
+    return int(np.ceil(n_iters))
+
+
+def run_e2(
+    frame0_path: str = "set1_frames/frame_000.jpg",
+    frame1_path: str = "set1_frames/frame_001.jpg",
+):
+    img0 = cv2.imread(frame0_path)
+    img1 = cv2.imread(frame1_path)
+    gray0 = cv2.cvtColor(img0, cv2.COLOR_BGR2GRAY)
+    gray1 = cv2.cvtColor(img1, cv2.COLOR_BGR2GRAY)
+
+    # 1. 두 프레임의 SIFT 특징점 및 128차원 기술자 추출 (1회만 수행)
+    kps0, pyr0 = sift(gray0, num_octaves=2, num_scales=2, contrast_thresh=0.03)
+    xy0, desc0 = sift_descriptors(pyr0, kps0)
+
+    kps1, pyr1 = sift(gray1, num_octaves=2, num_scales=2, contrast_thresh=0.03)
+    xy1, desc1 = sift_descriptors(pyr1, kps1)
+
+    # 2. 실험 E2 조건: 미적용(None), 0.6, 0.75, 0.9
+    ratios = [
+        ("미적용 (Off)", None),
+        ("0.60", 0.60),
+        ("0.75", 0.75),
+        ("0.90", 0.90),
+    ]
+
+    md_lines = [
+        "| Ratio Test 임계값 | 전체 매칭 수 (Matches) | 인라이어 수 (Inliers) | 인라이어 비율 ($w$) | 이론적 필요 RANSAC 반복 횟수 ($p=0.99$) |",
+        "| :---: | :---: | :---: | :---: | :---: |",
+    ]
+
+    for label, ratio in ratios:
+        matches = match(desc0, desc1, ratio_thresh=ratio)
+        num_matches = len(matches)
+
+        # 인라이어 비율을 안정적으로 측정하기 위해 충분한 반복 횟수(2000회)로 RANSAC 실행
+        _, inlier_mask = homography_ransac(
+            xy0,
+            xy1,
+            matches,
+            num_iters=2000,
+            reproj_thresh=3.0,
+            seed=42,
+        )
+
+        num_inliers = int(np.sum(inlier_mask))
+        inlier_ratio = (num_inliers / num_matches) if num_matches > 0 else 0.0
+        req_iters = compute_required_ransac_iters(inlier_ratio, sample_size=4, confidence=0.99)
+        iters_str = f"{req_iters:,}회" if np.isfinite(req_iters) else "발산 (불가)"
+
+        md_lines.append(
+            f"| **{label}** | {num_matches}쌍 | {num_inliers}쌍 | **{inlier_ratio * 100:.1f}%** | **{iters_str}** |"
+        )
+
+    table_text = "\n".join(md_lines)
+    print("\n[E2: Lowe's Ratio Test 임계값별 매칭 및 RANSAC 요구 반복 횟수 비교]\n")
+    print(table_text)
+
+    with open("e2_table.md", "w", encoding="utf-8") as f:
+        f.write(table_text + "\n")
+
+
+if __name__ == "__main__":
+    run_e2()
