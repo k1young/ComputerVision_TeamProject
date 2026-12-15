@@ -14,10 +14,7 @@ from pipeline import (
 
 
 def compute_warped_area_ratio(img_shape: tuple[int, int], H: np.ndarray) -> float:
-    """
-    단일 호모그래피 H 적용 후 이미지 사각형 면적이 원본 대비 몇 배로 변했는지 계산
-    - 정상 패닝/회전이면 0.8 ~ 1.5 수준, 원근 성분이 폭주(소실점 근접)하면 수십~수백 배로 발산
-    """
+    
     h, w = img_shape[:2]
     corners = np.array([
         [0.0,   0.0,   1.0],
@@ -28,10 +25,9 @@ def compute_warped_area_ratio(img_shape: tuple[int, int], H: np.ndarray) -> floa
 
     proj_h = (H @ corners.T).T
     if np.any(proj_h[:, 2] <= 1e-6):
-        return float("inf")  # 키랄리티(Chirality) 붕괴: 꼭짓점이 카메라 평면 뒤로 넘어감
+        return float("inf")  
 
     pts = proj_h[:, :2] / proj_h[:, 2:3]
-    # 신발끈 공식(Shoelace formula)으로 투영 사각형 면적 계산
     x, y = pts[:, 0], pts[:, 1]
     warped_area = 0.5 * abs(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1)))
     orig_area = float(h * w)
@@ -46,9 +42,7 @@ def draw_pair_match_strip(
     matches: np.ndarray,
     inliers: np.ndarray,
 ) -> np.ndarray:
-    """
-    인접 프레임 쌍의 인라이어(초록) 및 아웃라이어(빨강) 매칭 시각화 이미지 생성
-    """
+    
     h1, w1 = img_a.shape[:2]
     h2, w2 = img_b.shape[:2]
     canvas = np.zeros((max(h1, h2), w1 + w2, 3), dtype=np.uint8)
@@ -77,7 +71,7 @@ def run_e9(
     n = len(color_imgs)
     print(f"Set 2 로드 완료: 총 {n}장 ({paths[0]} ~ {paths[-1]})\n")
 
-    # 1. Set 1과 동일한 기본 SIFT 파라미터로 특징점 및 기술자 추출
+    # 1. SIFT 및 기술자 추출
     all_xy = []
     all_desc = []
     for i, g in enumerate(gray_imgs):
@@ -87,7 +81,7 @@ def run_e9(
         all_desc.append(desc)
         print(f"  - Frame {i:03d}: 검출 특징점 {len(kps)}개 -> 유효 SIFT 기술자 {len(xy)}개")
 
-    # 2. 인접 쌍별 매칭 및 RANSAC 호모그래피 추정 + 붕괴 지점 진단
+    # 2. 인접 쌍별 매칭 및 RANSAC 호모그래피 추정
     pairwise_H = []
     pair_vis_list = []
 
@@ -122,7 +116,6 @@ def run_e9(
                 f"| **Pair {i} → {i+1}** | {len(all_xy[i])} / {len(all_xy[i+1])} | {num_m}쌍 | "
                 f"**{num_inl}쌍 ({inl_ratio:.1f}%)** | N/A | N/A | {status} |"
             )
-            # 파이프라인 강제 진행을 위해 항등행렬 대체 후 기록
             pairwise_H.append(np.eye(3, dtype=np.float64))
             continue
 
@@ -149,7 +142,7 @@ def run_e9(
     with open("e9_diagnosis_table.md", "w", encoding="utf-8") as f:
         f.write(table_text + "\n")
 
-    # 3. 쌍별 매칭 시각화 그림 저장 (e9_set2_pair_matches.png)
+    # 3. 쌍별 매칭 시각화 그림 저장
     fig, axes = plt.subplots(len(pair_vis_list), 1, figsize=(14, 4.2 * len(pair_vis_list)))
     if len(pair_vis_list) == 1:
         axes = [axes]
@@ -167,7 +160,7 @@ def run_e9(
     canvas_w, canvas_h, _ = panorama_canvas(color_imgs, H_to_ref)
     print(f"\n계산된 Set 2 파노라마 캔버스 크기: {canvas_w} x {canvas_h} (기준 프레임: {ref_idx}번)")
 
-    # 원근 붕괴로 캔버스가 8000px 이상 폭발할 경우 메모리 에러 방지를 위해 출력 해상도 스케일링 적용
+    
     MAX_DIM = 6000
     if canvas_w > MAX_DIM or canvas_h > MAX_DIM:
         scale_down = MAX_DIM / max(canvas_w, canvas_h)
@@ -186,7 +179,7 @@ def run_e9(
 
     pano_set2 = stitch_panorama(color_imgs, H_to_ref_safe, warp_mode="inverse", blend_mode="alpha")
     cv2.imwrite("e9_set2_panorama.jpg", pano_set2)
-    print("Set 2 스티칭 결과 이미지 저장 완료: e9_set2_panorama.jpg")
+    print("Set 2 스티칭 결과 이미지: e9_set2_panorama.jpg")
 
 
 if __name__ == "__main__":
