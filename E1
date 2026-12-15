@@ -12,9 +12,7 @@ from test_pairs import downscaled_copy, correct_matches
 
 
 def extract_harris_with_sift_desc(gray: np.ndarray, pyr: list[list[np.ndarray]]):
-    """
-    Harris 검출기로 찾은 코너 좌표에 동일한 SIFT 기술자를 적용하여 공정하게 매칭 비교
-    """
+    
     pts = harris_detector(gray, window_size=5, alpha=0.04, thresh_ratio=0.01, nms_size=5)
     harris_kps = [
         {"x": float(x), "y": float(y), "octave": 0, "scale_idx": 1, "sigma": 1.6 * (2**0.5)}
@@ -115,9 +113,8 @@ def run_e1a(
 
         table_rows.append(row_stats)
 
-    # -------------------------------------------------------------------------
-    # 1. 1개의 결과 표 출력 및 Markdown 파일 저장
-    # -------------------------------------------------------------------------
+    
+    # 결과 표 출력 및 Markdown 파일 저장
     md_lines = [
         "| 비교 쌍 (Image Pair) | 검출기 (Detector) | 검출 특징점 수 (A / B) | 전체 매칭 수 | 올바른 매칭 수 (Correct) | 정밀도 (Precision) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: |",
@@ -135,9 +132,8 @@ def run_e1a(
     with open("e1a_table.md", "w", encoding="utf-8") as f:
         f.write(table_text + "\n")
 
-    # -------------------------------------------------------------------------
-    # 2. 1개의 종합 비교 그림 저장 (2행 x 4열: Harris vs SIFT)
-    # -------------------------------------------------------------------------
+    
+    # 종합 비교 그림 저장 (2행 x 4열: Harris vs SIFT)
     fig, axes = plt.subplots(2, 4, figsize=(22, 9))
     for row_idx, det_name in enumerate(["Harris", "SIFT"]):
         for col_idx, (c_title, n_corr, n_tot, canvas) in enumerate(vis_grid[det_name]):
@@ -153,7 +149,7 @@ def run_e1a(
     plt.tight_layout()
     plt.savefig("e1a_comparison.png", dpi=200, bbox_inches="tight")
     plt.close()
-    print("\n종합 비교 그림 저장 완료: e1a_comparison.png / 표 저장 완료: e1a_table.md")
+    print("\n그림: e1a_comparison.png / 표: e1a_table.md")
 
 
 if __name__ == "__main__":
