@@ -1,0 +1,160 @@
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from pipeline import (
+    harris_detector,
+    sift,
+    sift_descriptors,
+    match,
+    homography_ransac,
+)
+from test_pairs import downscaled_copy, correct_matches
+
+
+def extract_harris_with_sift_desc(gray: np.ndarray, pyr: list[list[np.ndarray]]):
+    """
+    Harris 검출기로 찾은 코너 좌표에 동일한 SIFT 기술자를 적용하여 공정하게 매칭 비교
+    """
+    pts = harris_detector(gray, window_size=5, alpha=0.04, thresh_ratio=0.01, nms_size=5)
+    harris_kps = [
+        {"x": float(x), "y": float(y), "octave": 0, "scale_idx": 1, "sigma": 1.6 * (2**0.5)}
+        for x, y in pts
+    ]
+    return sift_descriptors(pyr, harris_kps)
+
+
+def make_match_canvas(
+    img_a: np.ndarray,
+    img_b: np.ndarray,
+    xy_a: np.ndarray,
+    xy_b: np.ndarray,
+    matches: np.ndarray,
+    inlier_mask: np.ndarray,
+) -> np.ndarray:
+    """
+    두 이미지를 나란히 배치하고 올바른 매칭(초록색)과 잘못된 매칭(빨간색)을 그린 RGB 이미지 반환
+    """
+    h1, w1 = img_a.shape[:2]
+    h2, w2 = img_b.shape[:2]
+    canvas = np.zeros((max(h1, h2), w1 + w2, 3), dtype=np.uint8)
+    canvas[:h1, :w1] = cv2.cvtColor(img_a, cv2.COLOR_BGR2RGB)
+    canvas[:h2, w1:] = cv2.cvtColor(img_b, cv2.COLOR_BGR2RGB)
+
+    for (idx_a, idx_b), is_ok in zip(matches, inlier_mask):
+        pt1 = tuple(np.round(xy_a[idx_a]).astype(int))
+        pt2 = tuple(np.round(xy_b[idx_b]).astype(int) + np.array([w1, 0]))
+        color = (0, 230, 0) if is_ok else (230, 40, 40)
+        cv2.circle(canvas, pt1, 4, color, -1)
+        cv2.circle(canvas, pt2, 4, color, -1)
+        cv2.line(canvas, pt1, pt2, color, 2)
+
+    return canvas
+
+
+def run_e1a(
+    frame0_path: str = "set1_frames/frame_000.jpg",
+    frame1_path: str = "set1_frames/frame_001.jpg",
+):
+    img0 = cv2.imread(frame0_path)
+    img1 = cv2.imread(frame1_path)
+    gray0 = cv2.cvtColor(img0, cv2.COLOR_BGR2GRAY)
+    gray1 = cv2.cvtColor(img1, cv2.COLOR_BGR2GRAY)
+
+    # 스케일 3.0x 축소 복사본까지 안정적으로 검출하기 위해 num_octaves=3 사용
+    NUM_OCTAVES = 3
+    NUM_SCALES = 2
+    CONTRAST_THRESH = 0.03
+    RATIO_THRESH = 0.75
+
+    # 기준 프레임(frame_000) 특징점 및 기술자 추출
+    sift_kps0, pyr0 = sift(gray0, num_octaves=NUM_OCTAVES, num_scales=NUM_SCALES, contrast_thresh=CONTRAST_THRESH)
+    sift_xy0, sift_desc0 = sift_descriptors(pyr0, sift_kps0)
+    harris_xy0, harris_desc0 = extract_harris_with_sift_desc(gray0, pyr0)
+
+    # 비교 대상 4가지 조건 구성: (조건명, 대상 컬러이미지, 대상 그레이이미지, 정답 변환행렬 T 또는 None)
+    scale_factors = [1.5, 2.0, 3.0]
+    test_cases = [
+        ("Adjacent Frame\n(frame_000 vs 001)", img1, gray1, None),
+    ]
+    for factor in scale_factors:
+        g_scaled, T_gt = downscaled_copy(gray0, factor)
+        im_scaled, _ = downscaled_copy(img0, factor)
+        test_cases.append((f"Downscaled {factor}x\n(1/{factor:.2g} size)", im_scaled, g_scaled, T_gt))
+
+    # 결과 저장용 구조
+    table_rows = []
+    vis_grid = {"Harris": [], "SIFT": []}
+
+    for case_name, img_b, gray_b, T_gt in test_cases:
+        sift_kps_b, pyr_b = sift(gray_b, num_octaves=NUM_OCTAVES, num_scales=NUM_SCALES, contrast_thresh=CONTRAST_THRESH)
+        sift_xy_b, sift_desc_b = sift_descriptors(pyr_b, sift_kps_b)
+        harris_xy_b, harris_desc_b = extract_harris_with_sift_desc(gray_b, pyr_b)
+
+        row_stats = {"case": case_name.replace("\n", " ")}
+
+        for det_name, xy_a, desc_a, xy_b, desc_b in [
+            ("Harris", harris_xy0, harris_desc0, harris_xy_b, harris_desc_b),
+            ("SIFT",   sift_xy0,   sift_desc0,   sift_xy_b,   sift_desc_b),
+        ]:
+            matches = match(desc_a, desc_b, ratio_thresh=RATIO_THRESH)
+
+            if T_gt is not None:
+                # 합성 스케일 변환: test_pairs.py 의 correct_matches 로 정확한 정답 매칭 판별
+                ok_mask = correct_matches(xy_a, xy_b, matches, T_gt, tol=3.0)
+            else:
+                # 인접 실제 프레임: RANSAC 인라이어를 올바른 매칭으로 판별
+                _, ok_mask = homography_ransac(xy_a, xy_b, matches, num_iters=1000, reproj_thresh=3.0)
+
+            num_total = len(matches)
+            num_correct = int(np.sum(ok_mask))
+            precision = (num_correct / num_total * 100.0) if num_total > 0 else 0.0
+
+            row_stats[det_name] = (len(xy_a), len(xy_b), num_total, num_correct, precision)
+            canvas = make_match_canvas(img0, img_b, xy_a, xy_b, matches, ok_mask)
+            vis_grid[det_name].append((case_name, num_correct, num_total, canvas))
+
+        table_rows.append(row_stats)
+
+    # -------------------------------------------------------------------------
+    # 1. 1개의 결과 표 출력 및 Markdown 파일 저장
+    # -------------------------------------------------------------------------
+    md_lines = [
+        "| 비교 쌍 (Image Pair) | 검출기 (Detector) | 검출 특징점 수 (A / B) | 전체 매칭 수 | 올바른 매칭 수 (Correct) | 정밀도 (Precision) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for r in table_rows:
+        for det in ["Harris", "SIFT"]:
+            ka, kb, tot, corr, prec = r[det]
+            md_lines.append(
+                f"| {r['case']} | **{det}** | {ka} / {kb} | {tot} | **{corr}** | {prec:.1f}% |"
+            )
+
+    table_text = "\n".join(md_lines)
+    print("\n[E1a 결과 표]\n")
+    print(table_text)
+    with open("e1a_table.md", "w", encoding="utf-8") as f:
+        f.write(table_text + "\n")
+
+    # -------------------------------------------------------------------------
+    # 2. 1개의 종합 비교 그림 저장 (2행 x 4열: Harris vs SIFT)
+    # -------------------------------------------------------------------------
+    fig, axes = plt.subplots(2, 4, figsize=(22, 9))
+    for row_idx, det_name in enumerate(["Harris", "SIFT"]):
+        for col_idx, (c_title, n_corr, n_tot, canvas) in enumerate(vis_grid[det_name]):
+            ax = axes[row_idx, col_idx]
+            ax.imshow(canvas)
+            ax.set_title(
+                f"[{det_name}] {c_title}\nCorrect Matches: {n_corr} / {n_tot}",
+                fontsize=11,
+                fontweight="bold",
+            )
+            ax.axis("off")
+
+    plt.tight_layout()
+    plt.savefig("e1a_comparison.png", dpi=200, bbox_inches="tight")
+    plt.close()
+    print("\n종합 비교 그림 저장 완료: e1a_comparison.png / 표 저장 완료: e1a_table.md")
+
+
+if __name__ == "__main__":
+    run_e1a()
