@@ -100,7 +100,7 @@ def evaluate_seam_and_ghosting(
     return seam_jump, mixed_ratio, sharpness_drop
 
 
-def run_e6(
+def run_q5(
     frame0_path: str = "set1_frames/frame_000.jpg",
     frame1_path: str = "set1_frames/frame_001.jpg",
 ):
@@ -118,7 +118,7 @@ def run_e6(
     warped1, valid1 = warp_inverse(img1, H_c_list[0], canvas_shape)
     warped2, valid2 = warp_inverse(img2, H_c_list[1], canvas_shape)
 
-    # 2. 실험 E6 조건: 폭 0, 10, 50, 200 px 및 겹치는 영역 전체(None)
+    # 2. 실험 Q5 조건: 폭 0, 10, 50, 200 px 및 겹치는 영역 전체(None)
     band_configs = [
         ("0 px (Hard Seam)", 0),
         ("10 px", 10),
@@ -151,9 +151,9 @@ def run_e6(
             ref_seams = seam_coords
 
     table_text = "\n".join(md_lines)
-    print("\n[E6: 블렌딩 폭에 따른 이음새 및 고스팅 비교]\n")
+    print("\n[Q5: 블렌딩 폭에 따른 이음새 및 고스팅 비교]\n")
     print(table_text)
-    with open("e6_table.md", "w", encoding="utf-8") as f:
+    with open("q5_table.md", "w", encoding="utf-8") as f:
         f.write(table_text + "\n")
 
     # 3. 시각적 비교 그림 생성 (상단: 전체 파노라마 / 하단: 이음새 중앙선 확대 크롭)
@@ -181,8 +181,8 @@ def run_e6(
     plt.tight_layout()
     plt.savefig("e6_comparison.png", dpi=200, bbox_inches="tight")
     plt.close()
-    print("\n그림: e6_comparison.png / 표: e6_table.md")
+    print("\n그림: q5_comparison.png / 표: q5_table.md")
 
 
 if __name__ == "__main__":
-    run_e6()
+    run_q5()
