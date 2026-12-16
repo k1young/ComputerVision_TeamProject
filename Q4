@@ -207,7 +207,7 @@ def run_q4(frame_pattern: str = "set1_frames/frame_*.jpg", num_frames: int = 3):
         axes[1, col_idx].axis("off")
 
     plt.tight_layout()
-    plt.savefig("e5_comparison.png", dpi=200, bbox_inches="tight")
+    plt.savefig("q4_comparison.png", dpi=200, bbox_inches="tight")
     plt.close()
     print("\n그림: q4_comparison.png / 표: q4_table.md")
 
