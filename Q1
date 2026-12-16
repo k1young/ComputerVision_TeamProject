@@ -49,7 +49,7 @@ def make_match_canvas(
     return canvas
 
 
-def run_e1a(
+def run_q1(
     frame0_path: str = "set1_frames/frame_000.jpg",
     frame1_path: str = "set1_frames/frame_001.jpg",
 ):
@@ -149,8 +149,8 @@ def run_e1a(
     plt.tight_layout()
     plt.savefig("e1a_comparison.png", dpi=200, bbox_inches="tight")
     plt.close()
-    print("\n그림: q1a_comparison.png / 표: q1a_table.md")
+    print("\n그림: q1_comparison.png / 표: q1_table.md")
 
 
 if __name__ == "__main__":
-    run_e1a()
+    run_q1()
