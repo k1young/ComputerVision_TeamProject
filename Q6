@@ -58,7 +58,7 @@ def draw_pair_match_strip(
     return canvas
 
 
-def run_e9(
+def run_q6(
     frame_pattern: str = "set2_frames/frame_*.jpg",
     max_frames: int = 5,
 ):
@@ -137,9 +137,9 @@ def run_e9(
         pairwise_H.append(H_pair)
 
     table_text = "\n".join(md_lines)
-    print("\n[E9: Set 2 프레임 쌍별 파이프라인 단계 진단 표]\n")
+    print("\n[Q6: Set 2 프레임 쌍별 파이프라인 단계 진단 표]\n")
     print(table_text)
-    with open("e9_diagnosis_table.md", "w", encoding="utf-8") as f:
+    with open("q6_diagnosis_table.md", "w", encoding="utf-8") as f:
         f.write(table_text + "\n")
 
     # 3. 쌍별 매칭 시각화 그림 저장
@@ -151,7 +151,7 @@ def run_e9(
         ax.set_title(f"[Set 2] {p_title} — Inliers: {n_inl} / {n_m}", fontsize=12, fontweight="bold")
         ax.axis("off")
     plt.tight_layout()
-    plt.savefig("e9_set2_pair_matches.png", dpi=180, bbox_inches="tight")
+    plt.savefig("q6_set2_pair_matches.png", dpi=180, bbox_inches="tight")
     plt.close()
 
     # 4. Set 2 전체 호모그래피 Chaining 및 스티칭 이미지 생성
@@ -178,9 +178,9 @@ def run_e9(
         H_to_ref_safe = H_to_ref
 
     pano_set2 = stitch_panorama(color_imgs, H_to_ref_safe, warp_mode="inverse", blend_mode="alpha")
-    cv2.imwrite("e9_set2_panorama.jpg", pano_set2)
-    print("Set 2 스티칭 결과 이미지: e9_set2_panorama.jpg")
+    cv2.imwrite("q6_set2_panorama.jpg", pano_set2)
+    print("Set 2 스티칭 결과 이미지: q6_set2_panorama.jpg")
 
 
 if __name__ == "__main__":
-    run_e9(frame_pattern="set2_frames/frame_*.jpg", max_frames=5)
+    run_q6(frame_pattern="set2_frames/frame_*.jpg", max_frames=5)
