@@ -28,7 +28,7 @@ def run_q3(
     matches = match(desc0, desc1, ratio_thresh=0.75)
     print(f"전체 매칭 수: {len(matches)}쌍 (각 조건별 {num_runs}회 독립 실행)\n")
 
-    # 2. 실험 E4 그리드: 반복 횟수(20, 100, 500) x 임계값 tau(1, 3, 10 px)
+    # 2. 실험 Q4 그리드: 반복 횟수(20, 100, 500) x 임계값 tau(1, 3, 10 px)
     iter_list = [20, 100, 500]
     thresh_list = [1.0, 3.0, 10.0]
 
