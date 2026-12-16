@@ -78,10 +78,10 @@ def run_e2(
         )
 
     table_text = "\n".join(md_lines)
-    print("\n[E2: Lowe's Ratio Test 임계값별 매칭 및 RANSAC 요구 반복 횟수 비교]\n")
+    print("\n[q2: Lowe's Ratio Test 임계값별 매칭 및 RANSAC 요구 반복 횟수 비교]\n")
     print(table_text)
 
-    with open("e2_table.md", "w", encoding="utf-8") as f:
+    with open("q2_table.md", "w", encoding="utf-8") as f:
         f.write(table_text + "\n")
 
 
