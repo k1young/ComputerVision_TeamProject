@@ -1,0 +1,210 @@
+import glob
+import cv2
+import numpy as np
+from pipeline import (
+    sift,
+    sift_descriptors,
+    match,
+    homography_ransac,
+    chain_homographies,
+    warp_inverse,
+)
+
+
+def compute_safe_roi_canvas(
+    images: list[np.ndarray],
+    H_to_ref_list: list[np.ndarray],
+    ref_idx: int,
+    max_expand_ratio: float = 2.5,
+) -> tuple[int, int, list[np.ndarray]]:
+    """
+    원근 폭주로 길게 뻗어나간 꼬리(Stretching)를 캔버스 계산에서 제외하고,
+    기준 프레임(ref_idx) 주변의 핵심 영역만 담도록 캔버스 크기와 변환 행렬을 제한
+    """
+    ref_h, ref_w = images[ref_idx].shape[:2]
+
+    all_x = [0.0, float(ref_w - 1)]
+    all_y = [0.0, float(ref_h - 1)]
+
+    # 기준 프레임 폭/높이의 max_expand_ratio 배수 이내로 바운딩 박스 클램핑
+    limit_min_x = -ref_w * (max_expand_ratio - 1.0)
+    limit_max_x = ref_w * max_expand_ratio
+    limit_min_y = -ref_h * 0.5
+    limit_max_y = ref_h * 1.5
+
+    for img, H in zip(images, H_to_ref_list):
+        h, w = img.shape[:2]
+        corners = np.array([
+            [0.0,   0.0,   1.0],
+            [w - 1, 0.0,   1.0],
+            [w - 1, h - 1, 1.0],
+            [0.0,   h - 1, 1.0],
+        ], dtype=np.float64)
+
+        warped = (H @ corners.T).T
+        # 동차 좌표 w가 양수인 정상 꼭짓점만 반영 (키랄리티 붕괴 꼭짓점 무시)
+        valid_w = warped[:, 2] > 0.1
+        if np.any(valid_w):
+            xy = warped[valid_w, :2] / warped[valid_w, 2:3]
+            clamped_x = np.clip(xy[:, 0], limit_min_x, limit_max_x)
+            clamped_y = np.clip(xy[:, 1], limit_min_y, limit_max_y)
+            all_x.extend(clamped_x.tolist())
+            all_y.extend(clamped_y.tolist())
+
+    min_x = int(np.floor(min(all_x)))
+    max_x = int(np.ceil(max(all_x)))
+    min_y = int(np.floor(min(all_y)))
+    max_y = int(np.ceil(max(all_y)))
+
+    canvas_w = max_x - min_x + 1
+    canvas_h = max_y - min_y + 1
+
+    T_offset = np.array([
+        [1.0, 0.0, -min_x],
+        [0.0, 1.0, -min_y],
+        [0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+
+    H_canvas_list = []
+    for H in H_to_ref_list:
+        H_c = T_offset @ H
+        if abs(H_c[2, 2]) > 1e-12:
+            H_c /= H_c[2, 2]
+        H_canvas_list.append(H_c)
+
+    return canvas_w, canvas_h, H_canvas_list
+
+
+def blend_with_50px_band(
+    warped_list: list[np.ndarray],
+    valid_list: list[np.ndarray],
+    band_width: float = 50.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    canvas_h, canvas_w = valid_list[0].shape
+    acc_img = warped_list[0].copy()
+    acc_valid = valid_list[0].copy()
+
+    for i in range(1, len(warped_list)):
+        next_img = warped_list[i]
+        next_valid = valid_list[i]
+
+        overlap = acc_valid & next_valid
+        only_acc = acc_valid & (~next_valid)
+        only_next = next_valid & (~acc_valid)
+
+        alpha_map = np.zeros((canvas_h, canvas_w), dtype=np.float64)
+        alpha_map[only_acc] = 1.0
+        alpha_map[only_next] = 0.0
+
+        for y in range(canvas_h):
+            ov_xs = np.where(overlap[y])[0]
+            if len(ov_xs) == 0:
+                continue
+
+            x_mid = 0.5 * (ov_xs[0] + ov_xs[-1])
+            dx = ov_xs - x_mid
+            alpha_vals = 0.5 - (dx / band_width)
+            alpha_map[y, ov_xs] = np.clip(alpha_vals, 0.0, 1.0)
+
+        a_3d = alpha_map[:, :, None]
+        acc_img = a_3d * acc_img + (1.0 - a_3d) * next_img
+        acc_valid = acc_valid | next_valid
+
+    return np.clip(acc_img, 0, 255).astype(np.uint8), acc_valid
+
+
+def crop_to_content(pano: np.ndarray, valid_mask: np.ndarray, min_coverage: float = 0.35) -> np.ndarray:
+    """
+    검은 여백과 얇게 뻗어나간 꼬리(행/열 픽셀 점유율이 min_coverage 미만인 외곽)를 잘라내어
+    실제 파노라마 본체만 남기는 후처리 크롭
+    """
+    row_cov = np.mean(valid_mask, axis=1)
+    col_cov = np.mean(valid_mask, axis=0)
+
+    valid_rows = np.where(row_cov >= min_coverage)[0]
+    valid_cols = np.where(col_cov >= min_coverage)[0]
+
+    if len(valid_rows) == 0 or len(valid_cols) == 0:
+        ys, xs = np.where(valid_mask)
+        return pano[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+
+    y1, y2 = int(valid_rows[0]), int(valid_rows[-1])
+    x1, x2 = int(valid_cols[0]), int(valid_cols[-1])
+    return pano[y1:y2 + 1, x1:x2 + 1]
+
+
+def generate_set1_clean_panorama(
+    frame_pattern: str = "set1_frames/frame_*.jpg",
+    stride: int = 15,          # 연속 프레임(1) 대신 15프레임 간격으로 충분한 이동량 확보
+    num_frames: int = 4,       # 핵심 구간 4장 선택
+    output_path: str = "set1_final_panorama.jpg",
+):
+    all_paths = sorted(glob.glob(frame_pattern))
+    paths = all_paths[::stride][:num_frames]
+    if len(paths) < 2:
+        # 전체 프레임 수가 적을 경우 간격을 자동으로 줄여 확보
+        paths = all_paths[::max(1, len(all_paths) // num_frames)][:num_frames]
+
+    color_imgs = [cv2.imread(p) for p in paths]
+    gray_imgs = [cv2.cvtColor(im, cv2.COLOR_BGR2GRAY) for im in color_imgs]
+    n = len(color_imgs)
+    print(f"선택된 프레임 ({n}장): {[p.split('/')[-1] for p in paths]}")
+
+    # 1. SIFT 특징점 및 기술자 추출
+    all_xy = []
+    all_desc = []
+    for i, gray in enumerate(gray_imgs):
+        kps, pyr = sift(gray, num_octaves=2, num_scales=2, contrast_thresh=0.02)
+        xy, desc = sift_descriptors(pyr, kps)
+        all_xy.append(xy)
+        all_desc.append(desc)
+
+    # 2. Lowe's Ratio Test (0.75) + RANSAC (500회, 3.0px)
+    pairwise_H = []
+    for i in range(n - 1):
+        matches = match(all_desc[i], all_desc[i + 1], ratio_thresh=0.75)
+        H_pair, inliers = homography_ransac(
+            all_xy[i],
+            all_xy[i + 1],
+            matches,
+            num_iters=500,
+            reproj_thresh=3.0,
+            seed=42,
+        )
+        if H_pair is None or np.sum(inliers) < 4:
+            raise RuntimeError(f"Pair {i} -> {i+1} 호모그래피 추정 실패")
+        print(f"  - Pair {i} -> {i+1}: 매칭 {len(matches)}쌍 / 인라이어 {np.sum(inliers)}쌍")
+        pairwise_H.append(H_pair)
+
+    # 3. 중앙 기준 프레임으로 Chaining 및 왜곡 클램핑 ROI 캔버스 계산
+    ref_idx = n // 2
+    H_to_ref = chain_homographies(pairwise_H, ref_idx=ref_idx)
+    canvas_w, canvas_h, H_canvas_list = compute_safe_roi_canvas(
+        color_imgs, H_to_ref, ref_idx=ref_idx, max_expand_ratio=2.2
+    )
+    canvas_shape = (canvas_h, canvas_w)
+    print(f"안전 ROI 캔버스 크기: {canvas_w} x {canvas_h}")
+
+    # 4. 이중 선형 보간 기반 역방향 워핑
+    warped_list = []
+    valid_list = []
+    for img, H_c in zip(color_imgs, H_canvas_list):
+        warped_img, valid_mask = warp_inverse(img, H_c, canvas_shape)
+        warped_list.append(warped_img)
+        valid_list.append(valid_mask)
+
+    # 5. 폭 50px 밴드 블렌딩 및 유효 콘텐츠 자동 크롭
+    raw_pano, union_valid = blend_with_50px_band(warped_list, valid_list, band_width=50.0)
+    clean_pano = crop_to_content(raw_pano, union_valid, min_coverage=0.35)
+
+    cv2.imwrite(output_path, clean_pano)
+    print(f"최종 파노라마 저장 완료: {output_path} (크기: {clean_pano.shape[1]} x {clean_pano.shape[0]})")
+
+
+if __name__ == "__main__":
+    generate_set1_clean_panorama(
+        frame_pattern="set1_frames/frame_*.jpg",
+        stride=15,
+        num_frames=4,
+        output_path="set1_final_panorama.jpg",
+    )
