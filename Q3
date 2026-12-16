@@ -8,7 +8,7 @@ from pipeline import (
 )
 
 
-def run_e4(
+def run_q3(
     frame0_path: str = "set1_frames/frame_000.jpg",
     frame1_path: str = "set1_frames/frame_001.jpg",
     num_runs: int = 10,
@@ -64,12 +64,12 @@ def run_e4(
             )
 
     table_text = "\n".join(md_lines)
-    print("[E4: RANSAC 반복 횟수 및 임계값(tau)에 따른 인라이어 수와 10회 실행 분산]\n")
+    print("[q3: RANSAC 반복 횟수 및 임계값(tau)에 따른 인라이어 수와 10회 실행 분산]\n")
     print(table_text)
 
-    with open("e4_table.md", "w", encoding="utf-8") as f:
+    with open("q3_table.md", "w", encoding="utf-8") as f:
         f.write(table_text + "\n")
 
 
 if __name__ == "__main__":
-    run_e4()
+    run_q3()
