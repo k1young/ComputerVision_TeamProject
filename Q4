@@ -138,7 +138,7 @@ def measure_roundtrip_quality(img: np.ndarray, H: np.ndarray, method: str) -> tu
     return mae, psnr
 
 
-def run_e5(frame_pattern: str = "set1_frames/frame_*.jpg", num_frames: int = 3):
+def run_q4(frame_pattern: str = "set1_frames/frame_*.jpg", num_frames: int = 3):
     paths = sorted(glob.glob(frame_pattern))[:num_frames]
     color_imgs = [cv2.imread(p) for p in paths]
     gray_imgs = [cv2.cvtColor(im, cv2.COLOR_BGR2GRAY) for im in color_imgs]
@@ -173,9 +173,9 @@ def run_e5(frame_pattern: str = "set1_frames/frame_*.jpg", num_frames: int = 3):
         )
 
     table_text = "\n".join(md_lines)
-    print("\n[E5: 워핑 및 보간 방식별 정량 비교]\n")
+    print("\n[Q4: 워핑 및 보간 방식별 정량 비교]\n")
     print(table_text)
-    with open("e5_table.md", "w", encoding="utf-8") as f:
+    with open("q4_table.md", "w", encoding="utf-8") as f:
         f.write(table_text + "\n")
 
     
@@ -209,8 +209,8 @@ def run_e5(frame_pattern: str = "set1_frames/frame_*.jpg", num_frames: int = 3):
     plt.tight_layout()
     plt.savefig("e5_comparison.png", dpi=200, bbox_inches="tight")
     plt.close()
-    print("\n그림: e5_comparison.png / 표: e5_table.md")
+    print("\n그림: q4_comparison.png / 표: q4_table.md")
 
 
 if __name__ == "__main__":
-    run_e5()
+    run_q4()
