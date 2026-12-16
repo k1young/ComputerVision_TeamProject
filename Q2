@@ -42,7 +42,7 @@ def run_q2(
     kps1, pyr1 = sift(gray1, num_octaves=2, num_scales=2, contrast_thresh=0.03)
     xy1, desc1 = sift_descriptors(pyr1, kps1)
 
-    # 2. 실험 E2 조건: 미적용(None), 0.6, 0.75, 0.9
+    # 2. 실험 Q2 조건: 미적용(None), 0.6, 0.75, 0.9
     ratios = [
         ("미적용 (Off)", None),
         ("0.60", 0.60),
