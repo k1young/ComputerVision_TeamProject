@@ -149,7 +149,7 @@ def run_e1a(
     plt.tight_layout()
     plt.savefig("e1a_comparison.png", dpi=200, bbox_inches="tight")
     plt.close()
-    print("\n그림: e1a_comparison.png / 표: e1a_table.md")
+    print("\n그림: q1a_comparison.png / 표: q1a_table.md")
 
 
 if __name__ == "__main__":
