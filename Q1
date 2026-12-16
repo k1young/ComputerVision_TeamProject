@@ -127,9 +127,9 @@ def run_q1(
             )
 
     table_text = "\n".join(md_lines)
-    print("\n[E1a 결과 표]\n")
+    print("\n[Q1 결과 표]\n")
     print(table_text)
-    with open("e1a_table.md", "w", encoding="utf-8") as f:
+    with open("q1_table.md", "w", encoding="utf-8") as f:
         f.write(table_text + "\n")
 
     
@@ -147,7 +147,7 @@ def run_q1(
             ax.axis("off")
 
     plt.tight_layout()
-    plt.savefig("e1a_comparison.png", dpi=200, bbox_inches="tight")
+    plt.savefig("q1_comparison.png", dpi=200, bbox_inches="tight")
     plt.close()
     print("\n그림: q1_comparison.png / 표: q1_table.md")
 
