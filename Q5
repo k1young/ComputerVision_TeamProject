@@ -179,7 +179,7 @@ def run_q5(
         axes[1, col_idx].axis("off")
 
     plt.tight_layout()
-    plt.savefig("e6_comparison.png", dpi=200, bbox_inches="tight")
+    plt.savefig("q5_comparison.png", dpi=200, bbox_inches="tight")
     plt.close()
     print("\n그림: q5_comparison.png / 표: q5_table.md")
 
